@@ -9,23 +9,27 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
-from .const import (CONF_BATTERY_CHARGE_POSITIVE, CONF_BATTERY_CHARGE_W, CONF_BATTERY_POWER_ENTITY,
+from .const import (CONF_BATTERY_CHARGE_POSITIVE, CONF_BATTERY_DISCHARGE_W, CONF_BATTERY_POWER_ENTITY,
                     CONF_BLOCK_ENTITY, CONF_BLOCK_STATE, CONF_CUT_MARGIN_W, CONF_DEADBAND_W, CONF_ENTER_PRICE,
                     CONF_EXIT_HOLD_SECONDS, CONF_EXIT_PRICE, CONF_EXPORT_SEEN_W, CONF_FAST_EXIT_PRICE, CONF_GRID_ENTITY,
                     CONF_GRID_EXPORT_NEGATIVE, CONF_HOLD_SECONDS, CONF_IMPORT_SEEN_W, CONF_LOAD_ENTITY,
                     CONF_LOAD_ROUND_KW, CONF_LOCKOUT_MINUTES, CONF_MAX_HOURS, CONF_MIN_ELEVATION, CONF_MIN_EXPORT_W,
                     CONF_MIN_INTERVAL, CONF_MIN_LIMIT_KW, CONF_PORT, CONF_PRICE_ENTITY, CONF_RAISE_MARGIN_W,
-                    CONF_RESTORE_MINUTES, CONF_RETRY_SECONDS, CONF_SCAN_SECONDS, CONF_SHADOW, CONF_SOC_ENTITY,
-                    CONF_SOC_EXPORT_W, CONF_SOC_HIGH, CONF_STALE_SECONDS, CONF_STEP_KW, CONF_SUN_ENTITY, CONF_TIMEOUT,
-                    DEFAULTS, DOMAIN, EVENT_EPISODE)
+                    CONF_REQUIRE_SOC_HIGH, CONF_RESTORE_MINUTES, CONF_RETRY_SECONDS, CONF_SCAN_SECONDS, CONF_SHADOW,
+                    CONF_SOC_ENTITY, CONF_SOC_EXPORT_W, CONF_SOC_HIGH, CONF_STALE_SECONDS, CONF_STEP_KW,
+                    CONF_SUN_ENTITY, CONF_TIMEOUT, DEFAULTS, DOMAIN, EVENT_EPISODE, LEGACY_KEYS)
 from .controller import TOLERANCE_KW, Reading, Settings, decide, floor_kw, start_condition
 from .sungrow_modbus import Dongle
 
 _LOGGER = logging.getLogger(__name__)
 STORE_VERSION = 1
+_UNSET = object()
 
 
 class LimitCoordinator(DataUpdateCoordinator):
+    _last_raise_grid_ts = None
+    _last_raise_battery_ts = None
+
     def __init__(self, hass: HomeAssistant, entry):
         self.entry = entry  # opt() needs it before the base class is set up
         super().__init__(hass, _LOGGER, name=DOMAIN, update_interval=timedelta(seconds=float(self.opt(CONF_SCAN_SECONDS))))
@@ -43,12 +47,20 @@ class LimitCoordinator(DataUpdateCoordinator):
         self._lock_until = 0.0  # monotonic time the lockout after a maximum duration stop ends
         self._enter_since = None  # monotonic time the start condition began to hold
         self._locked_out = False  # set by the max duration stop until the start condition goes away
+        self._last_raise_grid_ts = None  # last grid report timestamp that drove an import raise in this episode
+        self._last_raise_battery_ts = None  # last battery report timestamp that drove a discharge raise in this episode
         self.target_kw = None  # last limit the rule wanted (written, or only reported in shadow mode)
         self.reason = "starting"
 
     def opt(self, key):
-        """Setting from options, else the original setup data, else the default."""
-        return self.entry.options.get(key, self.entry.data.get(key, DEFAULTS.get(key)))
+        """Setting from options, else the original setup data, else legacy key, else the default."""
+        keys = (key, LEGACY_KEYS[key]) if key in LEGACY_KEYS else (key,)
+        for k in keys:
+            if k in self.entry.options:
+                return self.entry.options[k]
+            if k in self.entry.data:
+                return self.entry.data[k]
+        return DEFAULTS.get(key)
 
     price_entity = property(lambda self: self.opt(CONF_PRICE_ENTITY))
     grid_entity = property(lambda self: self.opt(CONF_GRID_ENTITY))
@@ -80,7 +92,8 @@ class LimitCoordinator(DataUpdateCoordinator):
             export_seen_w=float(o(CONF_EXPORT_SEEN_W)), import_seen_w=float(o(CONF_IMPORT_SEEN_W)),
             cut_margin_w=float(o(CONF_CUT_MARGIN_W)), raise_margin_w=float(o(CONF_RAISE_MARGIN_W)),
             step_kw=float(o(CONF_STEP_KW)), load_round_kw=float(o(CONF_LOAD_ROUND_KW)),
-            battery_charge_w=float(o(CONF_BATTERY_CHARGE_W)))
+            battery_discharge_w=float(o(CONF_BATTERY_DISCHARGE_W)),
+            require_soc_high=bool(o(CONF_REQUIRE_SOC_HIGH)))
 
     @property
     def watched_entities(self):
@@ -134,7 +147,18 @@ class LimitCoordinator(DataUpdateCoordinator):
         unit = (self.hass.states.get(entity).attributes.get("unit_of_measurement") or "").lower()
         return value * 1000 if unit == "kw" else value
 
-    def _reading(self, limit_kw):
+    def _reported_ts(self, entity):
+        """When the entity was last reported (advances even when consecutive polls report the same value)."""
+        st = self.hass.states.get(entity) if entity else None
+        if st is None:
+            return None
+        return getattr(st, "last_reported", None) or getattr(st, "last_updated", None)
+
+    def _reset_raise_gates(self):
+        self._last_raise_grid_ts = None
+        self._last_raise_battery_ts = None
+
+    def _reading(self, limit_kw, *, grid_ts=_UNSET, battery_ts=_UNSET):
         """Everything the rule looks at. `healthy` is False when a sensor it needs is missing or stale."""
         price = self._float(self.price_entity)
         grid = self._watts(self.grid_entity)
@@ -142,16 +166,24 @@ class LimitCoordinator(DataUpdateCoordinator):
         load = self._watts(self.load_entity) if self.load_entity else None
         soc = self._float(self.soc_entity) if self.soc_entity else None
         battery = self._watts(self.battery_power_entity) if self.battery_power_entity else None
-        if battery is not None and not self.opt(CONF_BATTERY_CHARGE_POSITIVE):
+        if battery is not None and self.opt(CONF_BATTERY_CHARGE_POSITIVE):
             battery = -battery
+        if grid_ts is _UNSET:
+            grid_ts = self._reported_ts(self.grid_entity)
+        if battery_ts is _UNSET:
+            battery_ts = self._reported_ts(self.battery_power_entity)
+        grid_fresh = (self._last_raise_grid_ts is None
+                      or (grid_ts is not None and grid_ts != self._last_raise_grid_ts))
+        battery_fresh = (self._last_raise_battery_ts is None
+                         or (battery_ts is not None and battery_ts != self._last_raise_battery_ts))
         elevation = self._float(self.sun_entity, "elevation")
         healthy = (price is not None and export is not None and bool(self.last_update_success)
                    and (not self.load_entity or load is not None) and (not self.soc_entity or soc is not None)
                    and (not self.battery_power_entity or battery is not None))
         return Reading(price=price, export_w=export, ac_w=float(self.data["ac_w"]), soc=soc, load_w=load,
-                       battery_charge_w=battery, blocked=self._blocked(),
+                       battery_discharge_w=battery, blocked=self._blocked(),
                        healthy=healthy, sun_ok=elevation is not None and elevation >= float(self.opt(CONF_MIN_ELEVATION)),
-                       limit_kw=limit_kw)
+                       limit_kw=limit_kw, grid_fresh=grid_fresh, battery_fresh=battery_fresh)
 
     # --- the claim: what this integration changed, kept on disk so a restart can still undo it ---
 
@@ -178,6 +210,7 @@ class LimitCoordinator(DataUpdateCoordinator):
     async def _set_claim(self, claim):
         self._claim = claim
         if claim is None:
+            self._reset_raise_gates()
             await self._store.async_remove()
         else:
             await self._store.async_save(claim)
@@ -232,7 +265,12 @@ class LimitCoordinator(DataUpdateCoordinator):
             self._shadow = None
         sim = self._shadow
         held = self._claim or sim
-        r = self._reading(sim["limit_kw"] if sim else live)
+        if held is None:
+            self._reset_raise_gates()
+        prev_limit = sim["limit_kw"] if sim else live
+        grid_ts = self._reported_ts(self.grid_entity)
+        battery_ts = self._reported_ts(self.battery_power_entity)
+        r = self._reading(prev_limit, grid_ts=grid_ts, battery_ts=battery_ts)
         s = self.settings
         now = time.monotonic()
         if r.price is not None and r.export_w is not None:
@@ -266,16 +304,26 @@ class LimitCoordinator(DataUpdateCoordinator):
         if d.action == "restore":
             if sim:
                 self._shadow = None
+                self._reset_raise_gates()
                 self._fire("end", d.reason)
             else:
                 await self._restore_locked(d.reason)
         elif d.action == "set":
+            applied = False
             if self.shadow:
                 await self._shadow_set(d, live)
+                applied = True
             elif self._claim is None:
                 await self._curtail(d.target_kw)
             else:
-                await self._retarget(d.target_kw)
+                applied = await self._retarget(d.target_kw)
+            if held is not None and applied and d.target_kw > prev_limit and not (r.export_w > s.export_seen_w):
+                if r.export_w < -s.import_seen_w and r.grid_fresh:
+                    self._last_raise_grid_ts = grid_ts
+                elif (r.battery_discharge_w is not None
+                      and r.battery_discharge_w > s.battery_discharge_w
+                      and r.battery_fresh):
+                    self._last_raise_battery_ts = battery_ts
         elif d.action == "hold" and self._claim:
             self._arm_restore()  # still limiting on purpose: keep the lapse timer ahead of us
 
@@ -304,11 +352,12 @@ class LimitCoordinator(DataUpdateCoordinator):
 
     async def _retarget(self, target):
         if not await self._still_ours():
-            return
+            return False
         _LOGGER.info("export limit %s -> %s kW", self._claim["applied_kw"], target)
         await self._write(target)  # only recorded once the write worked, so a failure is not mistaken for ours
         await self._set_claim({**self._claim, "applied_kw": target})
         self._fire("update", "following_house")
+        return True
 
     async def _external_change(self, live):
         if abs(live - self._claim["original_kw"]) < TOLERANCE_KW:

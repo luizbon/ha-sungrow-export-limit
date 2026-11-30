@@ -76,6 +76,7 @@ class Claim(unittest.TestCase):
         c._cancel_restore, c._last_change, c._lock = None, -1e9, asyncio.Lock()
         c._store, c._claim, c._shadow, c._enter_since, c._locked_out = FakeStore(), None, None, None, False
         c._exit_since, c._lock_until, c._cleared = None, 0.0, False
+        c._last_raise_grid_ts, c._last_raise_battery_ts = None, None
         c.target_kw, c.reason, c.last_update_success = None, "", True
         c.data = {"nominal_kw": 5.0, "limit_kw": limit, "ac_w": self.ac}
 
@@ -323,19 +324,197 @@ class Claim(unittest.TestCase):
         self.go(c.async_evaluate())  # the gate entity does not exist
         self.assertEqual(c.dongle.writes, [])
 
-    def test_battery_power_option_raises_the_limit(self):
-        c = self.make(5.0, battery_power_entity="sensor.b", battery_charge_w=150)
-        batt = lambda v: self.sensors(c, **{"sensor.b": SimpleNamespace(
-            state=str(v), attributes={"unit_of_measurement": "W"}, last_updated=c._states["sensor.p"].last_updated)})
-        batt(0)
+    def test_battery_power_option_raises_on_discharge_not_charge(self):
+        # Default convention (battery_charge_positive=True): positive = charging, negative = discharging
+        c = self.make(5.0, battery_power_entity="sensor.b", battery_discharge_w=150, battery_charge_positive=True)
+        batt = lambda c_, v, ts=None: self.sensors(c_, **{"sensor.b": SimpleNamespace(
+            state=str(v), attributes={"unit_of_measurement": "W"},
+            last_updated=ts or c_._states["sensor.p"].last_updated,
+            last_reported=ts or c_._states["sensor.p"].last_updated)})
+        batt(c, 0)
         self.go(c.async_evaluate())
-        self.grid, self.ac = 0.0, 950  # no export any more, battery soaking up 1 kW
+        self.grid, self.ac = 0.0, 950
         c.data = {**c.data, "ac_w": 950}
-        batt(1000)
+        # Charging at +2500 W must NOT raise
+        batt(c, 2500)
         self.go(c.async_evaluate())
-        self.assertEqual(c.dongle.writes, [0.95, 2.15])  # 0.95 + 1.0 + 0.2 margin
-        c2 = self.make(5.0, battery_power_entity="sensor.b", battery_charge_positive=False)  # sign flipped
-        self.assertEqual(c2.settings.battery_charge_w, 150.0)
+        self.assertEqual(c.dongle.writes, [0.95])
+        # Discharging at -1000 W MUST raise (0.95 + 1.0 + 0.2 margin = 2.15)
+        batt(c, -1000)
+        self.go(c.async_evaluate())
+        self.assertEqual(c.dongle.writes, [0.95, 2.15])
+
+        # AlphaESS convention (battery_charge_positive=False): positive = discharging, negative = charging
+        self.grid, self.ac = -2000.0, 3000
+        c2 = self.make(5.0, battery_power_entity="sensor.b", battery_discharge_w=150, battery_charge_positive=False)
+        batt(c2, 0)
+        self.go(c2.async_evaluate())
+        self.grid, self.ac = 0.0, 950
+        c2.data = {**c2.data, "ac_w": 950}
+        # Charging at -3000 W must NOT raise
+        batt(c2, -3000)
+        self.go(c2.async_evaluate())
+        self.assertEqual(c2.dongle.writes, [0.95])
+        # Discharging at +1000 W MUST raise
+        batt(c2, 1000)
+        self.go(c2.async_evaluate())
+        self.assertEqual(c2.dongle.writes, [0.95, 2.15])
+
+    def test_legacy_battery_charge_w_fallback(self):
+        c = self.make(5.0, battery_charge_w=220)
+        self.assertEqual(c.settings.battery_discharge_w, 220.0)
+        c.entry.options = {"battery_charge_w": 300}
+        self.assertEqual(c.settings.battery_discharge_w, 300.0)
+        c.entry.options = {"battery_discharge_w": 400}
+        self.assertEqual(c.settings.battery_discharge_w, 400.0)
+        c.entry.options = {"battery_discharge_w": 0}
+        self.assertEqual(c.settings.battery_discharge_w, 0.0)
+
+    def test_require_soc_high_option(self):
+        # High export (2000 W) with low SOC (70%) is blocked when require_soc_high=True
+        c = self.make(5.0, soc_entity="sensor.s", soc_high=93, soc_export_w=50, require_soc_high=True)
+        self.sensors(c, **{"sensor.s": SimpleNamespace(state="70", attributes={}, last_updated=c._states["sensor.p"].last_updated)})
+        self.go(c.async_evaluate())
+        self.assertEqual(c.dongle.writes, [])
+        # Missing / unknown SOC is also blocked
+        c_no_soc = self.make(5.0, soc_high=93, soc_export_w=50, require_soc_high=True)
+        self.go(c_no_soc.async_evaluate())
+        self.assertEqual(c_no_soc.dongle.writes, [])
+        # Once SOC >= soc_high and export >= soc_export_w, it starts
+        self.grid = -60.0
+        self.sensors(c, **{"sensor.s": SimpleNamespace(state="93", attributes={}, last_updated=c._states["sensor.p"].last_updated)})
+        self.go(c.async_evaluate())
+        self.assertEqual(len(c.dongle.writes), 1)
+        # With require_soc_high=False (default), low SOC with high export still starts
+        self.grid = -2000.0
+        c_off = self.make(5.0, soc_entity="sensor.s", soc_high=93, soc_export_w=50, require_soc_high=False)
+        self.sensors(c_off, **{"sensor.s": SimpleNamespace(state="70", attributes={}, last_updated=c_off._states["sensor.p"].last_updated)})
+        self.go(c_off.async_evaluate())
+        self.assertEqual(c_off.dongle.writes, [0.95])
+
+    def test_stale_grid_poll_does_not_ratchet_raise_and_load_floor_stays_ungated(self):
+        from homeassistant.util import dt as dt_util
+        t0 = dt_util.utcnow() - timedelta(seconds=60)
+        t1 = dt_util.utcnow() - timedelta(seconds=30)
+        t2 = dt_util.utcnow() - timedelta(seconds=10)
+        c = self.make(5.0, load_entity="sensor.l")
+        c._states["sensor.l"] = SimpleNamespace(state="800", attributes={"unit_of_measurement": "W"},
+                                                last_updated=t0, last_reported=t0)
+        c._states["sensor.g"] = SimpleNamespace(state="-2000", attributes={"unit_of_measurement": "W"},
+                                                last_updated=t0, last_reported=t0)
+        self.go(c.async_evaluate())
+        self.assertEqual(c.dongle.writes, [0.95])
+        # Poll T1 reports import 500 W -> raises 0.95 -> 1.65
+        c.data = {**c.data, "ac_w": 950}
+        c._states["sensor.g"] = SimpleNamespace(state="500", attributes={"unit_of_measurement": "W"},
+                                                last_updated=t1, last_reported=t1)
+        self.go(c.async_evaluate())
+        self.assertEqual(c.dongle.writes, [0.95, 1.65])
+        # Repeated eval (e.g. 30 s Sungrow scan) while grid is still at T1 -> MUST NOT ratchet
+        self.go(c.async_evaluate())
+        self.go(c.async_evaluate())
+        self.assertEqual(c.dongle.writes, [0.95, 1.65])
+        # Fresh poll T2 advances last_reported even with identical state "500" and same last_updated -> raises to 2.35
+        c._states["sensor.g"] = SimpleNamespace(state="500", attributes={"unit_of_measurement": "W"},
+                                                last_updated=t1, last_reported=t2)
+        self.go(c.async_evaluate())
+        self.assertEqual(c.dongle.writes, [0.95, 1.65, 2.35])
+        # House load jumps to 3000 W while grid is still stale at T2 -> floor raise is NEVER blocked
+        c._states["sensor.l"] = SimpleNamespace(state="3000", attributes={"unit_of_measurement": "W"},
+                                                last_updated=t2, last_reported=t2)
+        self.go(c.async_evaluate())
+        self.assertEqual(c.dongle.writes, [0.95, 1.65, 2.35, 3.0])
+
+    def test_stale_battery_poll_gating_and_episode_reset(self):
+        from homeassistant.util import dt as dt_util
+        t0 = dt_util.utcnow() - timedelta(seconds=60)
+        t1 = dt_util.utcnow() - timedelta(seconds=30)
+        t2 = dt_util.utcnow() - timedelta(seconds=10)
+        c = self.make(5.0, battery_power_entity="sensor.b", battery_charge_positive=False)
+        c._states["sensor.b"] = SimpleNamespace(state="0", attributes={"unit_of_measurement": "W"},
+                                                last_updated=t0, last_reported=t0)
+        self.go(c.async_evaluate())
+        self.assertEqual(c.dongle.writes, [0.95])
+        # Grid at 0 W, battery discharging 600 W at T1 -> raises 0.95 + 0.6 + 0.2 = 1.75
+        c.data = {**c.data, "ac_w": 950}
+        c._states["sensor.g"] = SimpleNamespace(state="0", attributes={"unit_of_measurement": "W"},
+                                                last_updated=t1, last_reported=t1)
+        c._states["sensor.b"] = SimpleNamespace(state="600", attributes={"unit_of_measurement": "W"},
+                                                last_updated=t1, last_reported=t1)
+        self.go(c.async_evaluate())
+        self.assertEqual(c.dongle.writes, [0.95, 1.75])
+        # Same T1 -> does NOT ratchet
+        self.go(c.async_evaluate())
+        self.assertEqual(c.dongle.writes, [0.95, 1.75])
+        # Fresh T2 (same numeric value, newer last_reported) -> raises 1.75 + 0.6 + 0.2 = 2.55
+        c._states["sensor.b"] = SimpleNamespace(state="600", attributes={"unit_of_measurement": "W"},
+                                                last_updated=t1, last_reported=t2)
+        self.go(c.async_evaluate())
+        self.assertEqual(c.dongle.writes, [0.95, 1.75, 2.55])
+        # Price recovers -> episode ends and raise gates reset
+        self.set_price(c, 0.1)
+        self.go(c.async_evaluate())
+        self.assertEqual(c.dongle.limit, 5.0)
+        self.assertIsNone(c._last_raise_grid_ts)
+        self.assertIsNone(c._last_raise_battery_ts)
+
+    def test_stale_poll_gating_in_shadow_mode(self):
+        from homeassistant.util import dt as dt_util
+        t0 = dt_util.utcnow() - timedelta(seconds=60)
+        t1 = dt_util.utcnow() - timedelta(seconds=30)
+        t2 = dt_util.utcnow() - timedelta(seconds=10)
+        c = self.make(5.0, shadow_mode=True, battery_power_entity="sensor.b", battery_charge_positive=False)
+        c._states["sensor.g"] = SimpleNamespace(state="-2000", attributes={"unit_of_measurement": "W"},
+                                                last_updated=t0, last_reported=t0)
+        c._states["sensor.b"] = SimpleNamespace(state="0", attributes={"unit_of_measurement": "W"},
+                                                last_updated=t0, last_reported=t0)
+        self.go(c.async_evaluate())
+        self.assertEqual(c.target_kw, 0.95)
+        # Import 500 W at T1 -> shadow raises to 1.65 once, then holds on stale T1
+        c.data = {**c.data, "ac_w": 950}
+        c._states["sensor.g"] = SimpleNamespace(state="500", attributes={"unit_of_measurement": "W"},
+                                                last_updated=t1, last_reported=t1)
+        self.go(c.async_evaluate())
+        self.assertEqual(c.target_kw, 1.65)
+        self.go(c.async_evaluate())
+        self.assertEqual(c.target_kw, 1.65)
+        # Fresh T2 -> shadow raises to 2.35
+        c._states["sensor.g"] = SimpleNamespace(state="500", attributes={"unit_of_measurement": "W"},
+                                                last_updated=t1, last_reported=t2)
+        self.go(c.async_evaluate())
+        self.assertEqual(c.target_kw, 2.35)
+        # Switch to battery discharge 600 W at T1 -> shadow raises to 3.15 once, holds on stale T1, raises on T2
+        c._states["sensor.g"] = SimpleNamespace(state="0", attributes={"unit_of_measurement": "W"},
+                                                last_updated=t2, last_reported=t2)
+        c._states["sensor.b"] = SimpleNamespace(state="600", attributes={"unit_of_measurement": "W"},
+                                                last_updated=t1, last_reported=t1)
+        self.go(c.async_evaluate())
+        self.assertEqual(c.target_kw, 3.15)
+        self.go(c.async_evaluate())
+        self.assertEqual(c.target_kw, 3.15)
+        c._states["sensor.b"] = SimpleNamespace(state="600", attributes={"unit_of_measurement": "W"},
+                                                last_updated=t1, last_reported=t2)
+        self.go(c.async_evaluate())
+        self.assertEqual(c.target_kw, 3.95)
+        self.assertEqual(c.dongle.writes, [])
+
+    def test_failed_raise_write_does_not_consume_meter_timestamp(self):
+        from homeassistant.util import dt as dt_util
+        t1 = dt_util.utcnow() - timedelta(seconds=10)
+        c = self.make(5.0)
+        self.go(c.async_evaluate())
+        self.assertEqual(c.dongle.writes, [0.95])
+        c.data = {**c.data, "ac_w": 950}
+        c._states["sensor.g"] = SimpleNamespace(state="500", attributes={"unit_of_measurement": "W"},
+                                                last_updated=t1, last_reported=t1)
+        c.dongle.write_fails = True
+        self.go(c.async_evaluate())
+        self.assertEqual(c.dongle.writes, [0.95])
+        self.assertIsNone(c._last_raise_grid_ts)
+        c.dongle.write_fails = False
+        self.go(c.async_evaluate())
+        self.assertEqual(c.dongle.writes, [0.95, 1.65])
+        self.assertEqual(c._last_raise_grid_ts, t1)
 
     def test_lockout_minutes_option(self):
         c = self.make(3.0, lockout_minutes=60)
