@@ -1,9 +1,10 @@
 """The closed-loop rule, free of Home Assistant so it can be tested on its own.
 
 Limiting starts only when the price is at or below the enter price AND the site is really exporting (or the
-battery is full and exporting a little), both held for the hold time. While limiting, the limit follows the
-house: it is cut by the export seen, raised when the site imports, and never goes below the house load or the
-configured minimum, nor above the limit the inverter had before. Anything doubtful ends the episode.
+battery is full and exporting a little; optionally requiring the battery to be full), both held for the hold
+time. While limiting, the limit follows the house: it is cut by the export seen, raised on a fresh meter poll
+when the site imports or the battery discharges, and never goes below the house load or the configured
+minimum, nor above the limit the inverter had before. Anything doubtful ends the episode.
 """
 import math
 from dataclasses import dataclass
@@ -31,7 +32,8 @@ class Settings:
     raise_margin_w: float = 200.0
     step_kw: float = 0.05
     load_round_kw: float = 0.1
-    battery_charge_w: float = 150.0
+    battery_discharge_w: float = 150.0
+    require_soc_high: bool = False
 
 
 @dataclass(frozen=True)
@@ -42,11 +44,13 @@ class Reading:
     ac_w: float | None
     soc: float | None = None  # None when no battery sensor is configured
     load_w: float | None = None  # None when no load sensor is configured
-    battery_charge_w: float | None = None  # None when no battery power sensor is configured; positive = charging
+    battery_discharge_w: float | None = None  # None when no battery power sensor is configured; positive = discharging
     blocked: bool = False  # the optional gate entity says not to limit
     healthy: bool = True  # every sensor that is needed is present and fresh
     sun_ok: bool = True
     limit_kw: float = 0.0  # the limit the inverter has (or, in shadow mode, would have)
+    grid_fresh: bool = True  # True when the grid meter has reported a new poll since the last import-driven raise
+    battery_fresh: bool = True  # True when the battery meter has reported a new poll since the last discharge-driven raise
 
 
 @dataclass(frozen=True)
@@ -59,6 +63,8 @@ class Decision:
 def start_condition(s: Settings, r: Reading) -> bool:
     if r.price is None or r.export_w is None or r.price > s.enter_price:
         return False
+    if s.require_soc_high:
+        return r.soc is not None and r.soc >= s.soc_high and r.export_w >= s.soc_export_w
     if r.export_w >= s.min_export_w:
         return True
     return r.soc is not None and r.soc >= s.soc_high and r.export_w >= s.soc_export_w
@@ -75,9 +81,9 @@ def target_kw(s: Settings, r: Reading, original_kw: float) -> float:
     if r.export_w > s.export_seen_w:
         raw = r.ac_w - r.export_w - s.cut_margin_w
     elif r.export_w < -s.import_seen_w:
-        raw = r.limit_kw * 1000 - r.export_w + s.raise_margin_w
-    elif r.battery_charge_w is not None and r.battery_charge_w > s.battery_charge_w:
-        raw = r.limit_kw * 1000 + r.battery_charge_w + s.raise_margin_w  # the battery absorbs it, no import needed
+        raw = r.limit_kw * 1000 - r.export_w + s.raise_margin_w if r.grid_fresh else r.limit_kw * 1000
+    elif r.battery_discharge_w is not None and r.battery_discharge_w > s.battery_discharge_w:
+        raw = r.limit_kw * 1000 + r.battery_discharge_w + s.raise_margin_w if r.battery_fresh else r.limit_kw * 1000
     else:
         raw = r.limit_kw * 1000
     stepped = round(raw / 1000 / s.step_kw) * s.step_kw

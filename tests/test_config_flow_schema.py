@@ -55,10 +55,32 @@ class FormsSerialise(unittest.TestCase):
     def test_setup_form_starts_in_shadow_mode(self):
         shadow = next(f for f in self._fields({}) if f["name"] == "shadow_mode")
         self.assertTrue(shadow["default"])
+        req_soc = next(f for f in self._fields({}) if f["name"] == "require_soc_high")
+        self.assertFalse(req_soc["default"])
+
+    def test_legacy_battery_charge_w_prefills_battery_discharge_w(self):
+        field = next(f for f in self._fields({"battery_charge_w": 220}) if f["name"] == "battery_discharge_w")
+        self.assertEqual(field["default"], 220)
+        field2 = next(f for f in self._fields({"battery_charge_w": 220, "battery_discharge_w": 310})
+                      if f["name"] == "battery_discharge_w")
+        self.assertEqual(field2["default"], 310)
 
     def test_rule_check_needs_exit_price_above_enter_price(self):
         self.assertTrue(self.flow._check_rule({"enter_price": 0.0, "exit_price": 0.0}))
         self.assertFalse(self.flow._check_rule({"enter_price": -0.005, "exit_price": 0.005}))
+
+    def test_rule_check_require_soc_high_needs_soc_entity(self):
+        self.assertEqual(
+            self.flow._check_rule({"enter_price": -0.005, "exit_price": 0.005, "require_soc_high": True}),
+            {"base": "require_soc_high_needs_soc_entity"})
+        self.assertEqual(
+            self.flow._check_rule({"enter_price": -0.005, "exit_price": 0.005, "require_soc_high": True,
+                                   "soc_entity": ""}),
+            {"base": "require_soc_high_needs_soc_entity"})
+        self.assertEqual(
+            self.flow._check_rule({"enter_price": -0.005, "exit_price": 0.005, "require_soc_high": True,
+                                   "soc_entity": "sensor.soc"}),
+            {})
 
     def test_cleared_optional_sensors_are_stored_as_none(self):
         out = self.flow._with_cleared({"price_entity": "sensor.p"})

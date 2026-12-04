@@ -10,6 +10,7 @@ CONF_EXIT_PRICE = "exit_price"  # stop limiting once the price is at or above th
 CONF_MIN_EXPORT_W = "min_export_w"
 CONF_SOC_HIGH = "soc_high"
 CONF_SOC_EXPORT_W = "soc_export_w"
+CONF_REQUIRE_SOC_HIGH = "require_soc_high"  # if on, never start limiting until battery SOC reaches soc_high
 CONF_HOLD_SECONDS = "hold_seconds"
 CONF_MIN_LIMIT_KW = "min_limit_kw"
 CONF_DEADBAND_W = "deadband_w"
@@ -21,9 +22,10 @@ CONF_MIN_ELEVATION = "min_sun_elevation"
 CONF_RESTORE_MINUTES = "restore_after_minutes"
 CONF_MIN_INTERVAL = "min_interval_seconds"
 
-CONF_BATTERY_POWER_ENTITY = "battery_power_entity"  # optional: lets the limit rise by what the battery absorbs
+CONF_BATTERY_POWER_ENTITY = "battery_power_entity"  # optional: raises the limit if over-curtailment forces battery discharge
 CONF_BATTERY_CHARGE_POSITIVE = "battery_charge_positive"
-CONF_BATTERY_CHARGE_W = "battery_charge_w"
+CONF_BATTERY_DISCHARGE_W = "battery_discharge_w"
+CONF_BATTERY_CHARGE_W = "battery_charge_w"  # legacy key read as fallback for existing config entries
 CONF_BLOCK_ENTITY = "block_entity"  # optional gate, for example a battery mode sensor
 CONF_BLOCK_STATE = "block_state"
 CONF_FAST_EXIT_PRICE = "fast_exit_price"  # optional: at or above this price, stop without waiting out the exit hold
@@ -42,6 +44,7 @@ CONF_TIMEOUT = "timeout"
 
 OPTIONAL_ENTITIES = (CONF_LOAD_ENTITY, CONF_SOC_ENTITY, CONF_BATTERY_POWER_ENTITY, CONF_BLOCK_ENTITY)
 OPTIONAL_VALUES = (CONF_FAST_EXIT_PRICE, CONF_BLOCK_STATE)  # a cleared field must not fall back to setup data
+LEGACY_KEYS = {CONF_BATTERY_DISCHARGE_W: CONF_BATTERY_CHARGE_W}
 EVENT_EPISODE = f"{DOMAIN}_episode"
 
 DEFAULTS = {
@@ -51,13 +54,14 @@ DEFAULTS = {
     CONF_MIN_EXPORT_W: 150,  # grid export that has to be seen before limiting starts
     CONF_SOC_HIGH: 93,  # a full battery cannot absorb the surplus, so a smaller export is enough
     CONF_SOC_EXPORT_W: 50,
+    CONF_REQUIRE_SOC_HIGH: False,  # off by default for sites without a battery; turn on to protect battery charging
     CONF_HOLD_SECONDS: 120,  # the start condition must hold this long
     CONF_MIN_LIMIT_KW: 0.3,  # never write below this
     CONF_DEADBAND_W: 250,  # ignore smaller changes of the target
     CONF_MAX_HOURS: 4.0,  # one episode never limits for longer than this
     CONF_STALE_SECONDS: 300,  # a price, grid, load or battery reading older than this is not trusted
-    CONF_BATTERY_CHARGE_POSITIVE: True,  # battery power reads positive while charging
-    CONF_BATTERY_CHARGE_W: 150,  # a battery charging harder than this means the limit can rise by that much
+    CONF_BATTERY_CHARGE_POSITIVE: True,  # battery power reads positive while charging (negative while discharging)
+    CONF_BATTERY_DISCHARGE_W: 150,  # a battery discharging harder than this means the limit was cut too far and is raised
     CONF_BLOCK_STATE: "",  # the gate blocks while the entity is in this state (empty with an entity set: never)
     CONF_EXIT_HOLD_SECONDS: 120,  # the stop price must hold this long (the fast exit price skips it)
     CONF_EXPORT_SEEN_W: 40,  # export above this is cut from the limit

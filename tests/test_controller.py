@@ -45,6 +45,15 @@ class Starting(unittest.TestCase):
         self.assertEqual(idle(rd(export_w=60, soc=80)).action, "idle")
         self.assertEqual(idle(rd(export_w=40, soc=95)).action, "idle")
 
+    def test_require_soc_high_blocks_low_and_unknown_soc_entry(self):
+        st = c.Settings(**{**S.__dict__, "require_soc_high": True})
+        go = lambda r: c.decide(st, r, original_kw=None, enter_held_s=999, episode_s=0, seconds_since_change=999)
+        self.assertEqual(go(rd(export_w=2000, soc=70)).action, "idle")
+        self.assertEqual(go(rd(export_w=2000, soc=None)).action, "idle")
+        self.assertEqual(go(rd(export_w=40, soc=95)).action, "idle")
+        self.assertEqual(go(rd(export_w=50, soc=93)).action, "set")
+        self.assertEqual(go(rd(export_w=2000, soc=95)).action, "set")
+
     def test_waits_for_the_hold_time(self):
         self.assertEqual(idle(enter_held_s=119).reason, "waiting_to_confirm")
         self.assertEqual(idle(enter_held_s=120).action, "set")
@@ -128,10 +137,39 @@ class Tunables(unittest.TestCase):
                      seconds_since_change=999, exit_held_s=0)
         self.assertEqual(d.reason, "price_recovered_fast")
 
-    def test_battery_charging_raises(self):
-        r = rd(limit_kw=0.95, ac_w=950, export_w=0, battery_charge_w=1000)
+    def test_battery_discharging_raises_and_charging_does_not(self):
+        # Discharging above threshold raises the limit by discharge + raise_margin
+        r = rd(limit_kw=0.95, ac_w=950, export_w=0, battery_discharge_w=1000)
         self.assertEqual(held(r).target_kw, 2.15)
-        self.assertEqual(held(rd(limit_kw=0.95, ac_w=950, export_w=0, battery_charge_w=100)).action, "hold")
+        # Discharging at or below threshold holds
+        self.assertEqual(held(rd(limit_kw=0.95, ac_w=950, export_w=0, battery_discharge_w=100)).action, "hold")
+        self.assertEqual(held(rd(limit_kw=0.95, ac_w=950, export_w=0, battery_discharge_w=150)).action, "hold")
+        # Charging (negative battery_discharge_w) must NEVER trigger a raise
+        self.assertEqual(held(rd(limit_kw=0.95, ac_w=950, export_w=0, battery_discharge_w=-3500)).action, "hold")
+
+    def test_stale_meter_blocks_feedback_raise_but_never_floor_or_restore(self):
+        # Stale grid reading holds instead of ratcheting import raise (or falsely triggering no_need_to_limit)
+        r_imp = rd(limit_kw=0.95, ac_w=950, export_w=-500, grid_fresh=False)
+        self.assertEqual(held(r_imp).action, "hold")
+        r_imp_big = rd(limit_kw=4.0, ac_w=4000, export_w=-1500, grid_fresh=False)
+        self.assertEqual(held(r_imp_big).action, "hold")
+        self.assertEqual(held(rd(limit_kw=0.95, ac_w=950, export_w=-500, grid_fresh=True)).target_kw, 1.65)
+        # Stale battery reading holds instead of ratcheting discharge raise
+        r_batt = rd(limit_kw=0.95, ac_w=950, export_w=0, battery_discharge_w=1000, battery_fresh=False)
+        self.assertEqual(held(r_batt).action, "hold")
+        self.assertEqual(held(rd(limit_kw=0.95, ac_w=950, export_w=0, battery_discharge_w=1000,
+                                 battery_fresh=True)).target_kw, 2.15)
+        # House load floor raise is NEVER blocked by stale grid or battery polls
+        r_load = rd(limit_kw=0.95, ac_w=950, export_w=-500, battery_discharge_w=1000, load_w=2200,
+                    grid_fresh=False, battery_fresh=False)
+        self.assertEqual((held(r_load).action, held(r_load).target_kw), ("set", 2.2))
+        # Restores are NEVER blocked by stale meter polls
+        for kw, reason in ((dict(price=0.01), "price_recovered"), (dict(blocked=True), "blocked"),
+                           (dict(sun_ok=False), "sun_low"), (dict(healthy=False), "sensors_unhealthy")):
+            d = held(rd(limit_kw=0.95, grid_fresh=False, battery_fresh=False, **kw))
+            self.assertEqual((d.action, d.reason), ("restore", reason))
+        d_max = held(rd(limit_kw=0.95, grid_fresh=False, battery_fresh=False), episode_s=4 * 3600)
+        self.assertEqual((d_max.action, d_max.reason), ("restore", "max_duration"))
 
     def test_blocked_gate(self):
         self.assertEqual(idle(rd(blocked=True)).reason, "blocked")

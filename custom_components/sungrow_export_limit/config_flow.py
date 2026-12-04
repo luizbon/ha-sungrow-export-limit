@@ -4,15 +4,15 @@ from homeassistant.const import CONF_HOST
 from homeassistant.core import callback
 from homeassistant.helpers import selector
 
-from .const import (CONF_BATTERY_CHARGE_POSITIVE, CONF_BATTERY_CHARGE_W, CONF_BATTERY_POWER_ENTITY, CONF_BLOCK_ENTITY,
-                    CONF_BLOCK_STATE, CONF_CUT_MARGIN_W, CONF_DEADBAND_W, CONF_ENTER_PRICE, CONF_EXIT_HOLD_SECONDS,
-                    CONF_EXIT_PRICE, CONF_EXPORT_SEEN_W, CONF_FAST_EXIT_PRICE, CONF_GRID_ENTITY,
+from .const import (CONF_BATTERY_CHARGE_POSITIVE, CONF_BATTERY_DISCHARGE_W, CONF_BATTERY_POWER_ENTITY,
+                    CONF_BLOCK_ENTITY, CONF_BLOCK_STATE, CONF_CUT_MARGIN_W, CONF_DEADBAND_W, CONF_ENTER_PRICE,
+                    CONF_EXIT_HOLD_SECONDS, CONF_EXIT_PRICE, CONF_EXPORT_SEEN_W, CONF_FAST_EXIT_PRICE, CONF_GRID_ENTITY,
                     CONF_GRID_EXPORT_NEGATIVE, CONF_HOLD_SECONDS, CONF_IMPORT_SEEN_W, CONF_LOAD_ENTITY,
                     CONF_LOAD_ROUND_KW, CONF_LOCKOUT_MINUTES, CONF_MAX_HOURS, CONF_MIN_ELEVATION, CONF_MIN_EXPORT_W,
                     CONF_MIN_INTERVAL, CONF_MIN_LIMIT_KW, CONF_PORT, CONF_PRICE_ENTITY, CONF_RAISE_MARGIN_W,
-                    CONF_RESTORE_MINUTES, CONF_RETRY_SECONDS, CONF_SCAN_SECONDS, CONF_SHADOW, CONF_SOC_ENTITY,
-                    CONF_SOC_EXPORT_W, CONF_SOC_HIGH, CONF_STALE_SECONDS, CONF_STEP_KW, CONF_SUN_ENTITY, CONF_TIMEOUT,
-                    DEFAULTS, DOMAIN, OPTIONAL_ENTITIES, OPTIONAL_VALUES)
+                    CONF_REQUIRE_SOC_HIGH, CONF_RESTORE_MINUTES, CONF_RETRY_SECONDS, CONF_SCAN_SECONDS, CONF_SHADOW,
+                    CONF_SOC_ENTITY, CONF_SOC_EXPORT_W, CONF_SOC_HIGH, CONF_STALE_SECONDS, CONF_STEP_KW,
+                    CONF_SUN_ENTITY, CONF_TIMEOUT, DEFAULTS, DOMAIN, LEGACY_KEYS, OPTIONAL_ENTITIES, OPTIONAL_VALUES)
 from .sungrow_modbus import Dongle
 
 SENSOR = selector.EntitySelector(selector.EntitySelectorConfig(domain="sensor"))
@@ -30,7 +30,12 @@ def _num(minimum, maximum, step="any", unit=None):
 def _rule_schema(current: dict) -> vol.Schema:
     """Rule settings shared by setup and options. `current` pre-fills each field."""
     def d(key):
-        return current.get(key, DEFAULTS.get(key))
+        if key in current:
+            return current[key]
+        legacy = LEGACY_KEYS.get(key)
+        if legacy and legacy in current:
+            return current[legacy]
+        return DEFAULTS.get(key)
 
     def entity(key, required):
         if required:
@@ -45,7 +50,7 @@ def _rule_schema(current: dict) -> vol.Schema:
         entity(CONF_SOC_ENTITY, False): SENSOR,
         entity(CONF_BATTERY_POWER_ENTITY, False): SENSOR,
         vol.Required(CONF_BATTERY_CHARGE_POSITIVE, default=d(CONF_BATTERY_CHARGE_POSITIVE)): selector.BooleanSelector(),
-        vol.Required(CONF_BATTERY_CHARGE_W, default=d(CONF_BATTERY_CHARGE_W)): _num(0, 20000, 10, "W"),
+        vol.Required(CONF_BATTERY_DISCHARGE_W, default=d(CONF_BATTERY_DISCHARGE_W)): _num(0, 20000, 10, "W"),
         entity(CONF_BLOCK_ENTITY, False): ANY_ENTITY,
         vol.Optional(CONF_BLOCK_STATE, description={"suggested_value": current.get(CONF_BLOCK_STATE)}): str,
         vol.Required(CONF_SHADOW, default=d(CONF_SHADOW)): selector.BooleanSelector(),
@@ -55,6 +60,7 @@ def _rule_schema(current: dict) -> vol.Schema:
             -10, 10),
         vol.Required(CONF_EXIT_HOLD_SECONDS, default=d(CONF_EXIT_HOLD_SECONDS)): _num(0, 1800, 10, "s"),
         vol.Required(CONF_MIN_EXPORT_W, default=d(CONF_MIN_EXPORT_W)): _num(0, 5000, 10, "W"),
+        vol.Required(CONF_REQUIRE_SOC_HIGH, default=d(CONF_REQUIRE_SOC_HIGH)): selector.BooleanSelector(),
         vol.Required(CONF_SOC_HIGH, default=d(CONF_SOC_HIGH)): _num(50, 100, 1, "%"),
         vol.Required(CONF_SOC_EXPORT_W, default=d(CONF_SOC_EXPORT_W)): _num(0, 5000, 10, "W"),
         vol.Required(CONF_HOLD_SECONDS, default=d(CONF_HOLD_SECONDS)): _num(0, 1800, 10, "s"),
@@ -83,6 +89,8 @@ def _rule_schema(current: dict) -> vol.Schema:
 def _check_rule(user_input: dict) -> dict:
     if user_input[CONF_EXIT_PRICE] <= user_input[CONF_ENTER_PRICE]:
         return {"base": "exit_price_not_above_enter_price"}
+    if user_input.get(CONF_REQUIRE_SOC_HIGH) and not user_input.get(CONF_SOC_ENTITY):
+        return {"base": "require_soc_high_needs_soc_entity"}
     return {}
 
 
