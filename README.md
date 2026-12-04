@@ -17,13 +17,35 @@ to the grid. The inverter has its own feed-in limit, and this integration writes
 Home Assistant cannot reach that limit on its own. The dongle's Modbus port (502) is wrapped in AES by
 the inverter, so a plain Modbus client gets nothing back. This integration speaks that protocol itself.
 
+<!-- ha-marketplace:exclude-start -->
+
 ## Install
 
-HACS: add this repository as a custom repository (category Integration), install it, and restart
-Home Assistant. Or copy `custom_components/sungrow_export_limit` into your `config/custom_components`
-folder and restart.
+### Home Assistant 2026.11 and newer
 
-Then go to Settings, Devices & services, Add integration, and search for "Sungrow export limit".
+1. Open **Settings > Marketplace**, use **Search** to find **Sungrow export limit**, and open the
+   repository page. You can also [open the repository in your Marketplace](https://my.home-assistant.io/redirect/marketplace_repository/?owner=luizbon&repository=ha-sungrow-export-limit&category=integration).
+2. Select **Install**, review the version shown, then select **Install** again.
+3. Restart Home Assistant if prompted. Follow the setup flow if it opens. Otherwise, go to
+   **Settings > Devices & services** and search for **Sungrow export limit** in the add dialog.
+
+If the repository is missing from your catalog, select **Add from link** in the Marketplace and
+connect GitHub if prompted. Enter `https://github.com/luizbon/ha-sungrow-export-limit` in **GitHub link**
+and select **Add**. If asked for a type, choose **Integration** and select **Add** again. Open the
+repository page and continue with **Install**.
+
+### Older Home Assistant versions and manual installation
+
+On older supported versions with HACS already installed, search there for **Sungrow export limit**,
+download it, and restart Home Assistant.
+
+To install manually, copy `custom_components/sungrow_export_limit` into your
+`config/custom_components` folder and restart Home Assistant.
+
+After either method, go to **Settings > Devices & services** and search for **Sungrow export limit**
+in the add dialog.
+
+<!-- ha-marketplace:exclude-end -->
 
 ## How the rule works
 
